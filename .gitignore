@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.venv
+
+# Data and model artifacts (large; regenerate with prepare.py / data scripts)
+*.parquet
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.pkl
+data/*
+!data/.gitkeep
+!data/*.py
+!data/*.md
+
+# Run outputs (keep the folder, not the contents)
+runs/*
+!runs/.gitkeep
+
+# Agent prompt files (generated per-session by launchers)
+CLAUDE.md
+AGENTS.md
+
+# Misc
+.DS_Store
+*.log
+wandb/
+results.tsv
