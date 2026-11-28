@@ -1,7 +1,7 @@
 # sleep-downscaling
 
 What sleep-like synaptic downscaling adds to weight decay in transformers.
-CS 2823R project, Harvard, fall 2026. Supervisor: Deqing Sun.
+
 
 ## Question
 
