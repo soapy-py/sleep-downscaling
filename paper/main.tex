@@ -1,0 +1,632 @@
+% How a Small Transformer Breaks and Recovers When Critical Weights Are Removed
+% Draft, 2 December 2026.
+%
+% This file compiles two ways:
+%  (1) With the official ICML style files (icml2025.sty, icml2025.bst, fancyhdr.sty, algorithm.sty,
+%      algorithmic.sty) in the same folder, it uses the ICML two-column format.
+%  (2) Without them, it falls back to a plain two-column layout that is close to it.
+% To get the real ICML format: open the ICML 2025 template on Overleaf and replace its main .tex,
+% .bib and figures with the ones in this folder.
+\documentclass{article}
+
+\newif\ifhaveicml
+\IfFileExists{icml2025.sty}{\haveicmltrue}{\haveicmlfalse}
+
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{hyperref}
+
+\ifhaveicml
+  \usepackage[accepted]{icml2025}
+  \makeatletter
+  \@ifundefined{ICML@appearing}{}{\renewcommand{\ICML@appearing}{CS 2823R course project, Harvard University, Fall 2026. Not peer reviewed.}}
+  \makeatother
+\else
+  \usepackage[letterpaper,top=1in,bottom=1in,left=0.75in,right=0.75in,columnsep=0.25in]{geometry}
+  \usepackage{times}
+  \usepackage[round]{natbib}
+  \twocolumn
+\fi
+
+\newcommand{\wt}{Wikipedia}
+\newcommand{\lossup}[1]{$+#1$}
+\newcommand{\ci}[2]{[#1,\,#2]}
+
+\setlength{\emergencystretch}{2.5em}
+\begin{document}
+
+\ifhaveicml
+\twocolumn[
+\icmltitle{How a Small Transformer Breaks and Recovers When Critical Weights Are Removed}
+\begin{icmlauthorlist}
+\icmlauthor{Sophie Chen}{harvard}
+\end{icmlauthorlist}
+\icmlaffiliation{harvard}{Harvard College, Cambridge, MA, USA. Course project for CS 2823R, mentored by Deqing Sun}
+\icmlcorrespondingauthor{Sophie Chen}{}
+\icmlkeywords{super weights, massive activations, fine-tuning, weight decay, mechanistic interpretability}
+\vskip 0.3in
+]
+\printAffiliationsAndNotice{}
+\else
+\twocolumn[
+\begin{center}
+{\Large\bfseries How a Small Transformer Breaks and Recovers When Critical Weights Are Removed\par}
+\vspace{0.6em}
+{\large Sophie Chen\par}
+\vspace{0.2em}
+{\normalsize Harvard College. Course project for CS 2823R, Fall 2026, mentored by Deqing Sun. Not peer reviewed.\par}
+\vspace{1.2em}
+\end{center}
+]
+\fi
+
+\begin{abstract}
+This project began as a test of a sleep-inspired idea: does it matter \emph{how} the weights of a transformer are shrunk if the \emph{amount} of shrinking is held fixed? In Qwen2.5-0.5B it does. Scaling every weight by one factor is nearly free, while capping the largest weights at the same norm destroys the model. Tracing the capping damage leads to two single weights, the largest entries of the MLP output matrices of layers 2 and 3. Setting either one to zero raises the loss on held-out \wt{} text by 1.49 or 0.09 nats per token. Setting both to zero raises it by 6.92, which is 4.4 times the sum. Both weights write into one channel of the residual stream at the first token. Restoring that single value in the damaged model removes 91\% of the damage, and corrupting it in the intact model reproduces 85\% of it. I then ask whether training can repair the damage. After 300 steps of fine-tuning on \wt{} text, the model with both weights zeroed reaches a loss of 2.69 against 2.65 for an undamaged model trained the same way (3 seeds). The two weights stay within 0.0004 of zero and the first-token signal does not return. The repair is narrow: on Python code, which is never trained on, the damaged model ends 2.05 nats above the undamaged one. In Qwen2.5-1.5B the same kind of first-token channel exists and is written by two adjacent early MLPs, but the write is spread over about five weights per layer, the largest weights by size carry none of it, and removing 99\% of the signal costs only 0.09 nats. No form of shrinking improved later fine-tuning. I list what these experiments do not establish, including several claims I made along the way that later tests overturned.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+The synaptic homeostasis hypothesis holds that learning strengthens synapses on net and that sleep scales them back down together, so that strong synapses stay strong relative to weak ones \citep{tononi2014sleep}. Work on spiking networks has built this into training and argues that a common multiplicative factor preserves the relative structure of the weights while decay toward a fixed target erodes it \citep{massey2026napping}. I set out to test the corresponding question in a transformer: with the total amount of shrinking matched, does the way the weights are shrunk matter?
+
+The first experiment answered yes, and in a more extreme way than I expected. Removing 0.1\% of the Frobenius norm of every weight matrix by scaling costs nothing measurable. Removing the same 0.1\% by capping the largest weights raises the loss from 2.95 to 6.77, which is most of the way to a model that has learned nothing. The damage is not spread out. It comes from two MLP output matrices, and within them from one weight each.
+
+The rest of the paper follows those two weights. The questions are simple.
+
+\begin{enumerate}
+\item \textbf{What breaks?} Which weights carry the damage, and how do they combine (Section~\ref{sec:two})?
+\item \textbf{Why does it break?} What do the two weights do in the forward pass, and is that the cause of the damage (Section~\ref{sec:channel})?
+\item \textbf{Can training fix it, and how?} After the weights are removed, does fine-tuning recover the loss, do the weights grow back, and does the recovery extend beyond the training data (Section~\ref{sec:repair})?
+\item \textbf{Is this one model's quirk?} Does a larger model of the same family have the same structure (Section~\ref{sec:second})?
+\end{enumerate}
+
+\paragraph{Summary of findings.}
+(i) How weights are shrunk matters far more than how much, and all of the difference traces to the largest weights. (ii) In Qwen2.5-0.5B two weights out of 494 million carry most of it, and they combine super-additively. (iii) Both feed one residual channel at the first token, and patching that one value accounts for 85 to 91\% of the damage. (iv) Fine-tuning repairs the loss on the data it sees without regrowing the weights or restoring the signal. (v) The repair does not transfer to other domains. (vi) Qwen2.5-1.5B has the same kind of channel written by two adjacent early layers, spread over more weights, and depends on it about 75 times less. (vii) The original sleep question has a negative answer in this setting: no shrink improved later fine-tuning.
+
+\paragraph{What is and is not new.}
+Single weights whose removal destroys a language model were reported by \citet{yu2024superweight}, who call them super weights, and very large first-token activations were described by \citet{sun2024massive}. This paper does not claim to have discovered either. What I add is narrower: a measurement of how two such weights interact, a patching test that ties the damage to one first-token value, and an account of what fine-tuning does after the weights are removed. I have not done an exhaustive search of the literature, and Section~\ref{sec:related} says where my reading is incomplete.
+
+\section{Related work}
+\label{sec:related}
+
+\paragraph{Super weights and massive activations.}
+\citet{yu2024superweight} report that a very small number of scalar weights in a language model are disproportionately important, that they sit in early MLP down-projection matrices, and that they are associated with unusually large activations. \citet{sun2024massive} describe activations that are orders of magnitude larger than the rest, concentrated at particular positions such as the first token and in a few channels. The channel I study has these properties: it is written at the first token by early MLPs (Section~\ref{sec:channel}) and, in the larger model, is removed again by a late layer (Section~\ref{sec:second}). I read both papers for their main claims and have not checked every experiment in them against mine. In particular I do not know whether either one measures the joint effect of removing two such weights or retrains after removal. The claims of novelty in this paper should be read with that caveat.
+
+\paragraph{Weight decay and the effective learning rate.}
+Decoupled weight decay multiplies each weight by a constant slightly below one at every step \citep{loshchilov2019adamw}, so it is already a proportional shrink. In normalized networks, the size of a weight matrix mainly sets its effective learning rate, the learning rate divided by the weight norm \citep{kosson2024rotational,liu2026elr}. Under Adam \citep{kingma2015adam} the size of an update does not depend on the size of the weight, so a matrix shrunk by a factor $\gamma$ moves $1/\gamma$ faster in relative terms. This predicts that a one-time shrink acts like a temporary learning-rate increase. Section~\ref{sec:other} tests that prediction. \citet{han2026wd} find that larger weight decay in pretraining improves later fine-tuning; my experiments apply a shrink after pretraining and do not test their setting.
+
+\paragraph{Shrinking as a plasticity tool.}
+Shrink-and-perturb \citep{ash2020warm} multiplies all weights by a constant and adds noise before further training. I did not add noise and did not run shrink-and-perturb.
+
+\section{Setup}
+\label{sec:setup}
+
+\paragraph{Models.}
+The main model is Qwen2.5-0.5B base \citep{qwen2025qwen25}: 24 layers, hidden size 896, 494 million parameters, pre-normalization, no normalization of queries and keys, and biases on the query, key and value projections. Each layer has seven weight matrices that I treat as targets: the query, key, value and output projections of attention, and the gate, up and down projections of the MLP. That gives 168 matrices. I call the MLP down projection the \emph{MLP output matrix}; row $i$ of that matrix writes into channel $i$ of the residual stream. Two more models appear as checks: Qwen3-1.7B-Base \citep{qwen2025qwen3}, which normalizes queries and keys, and Qwen2.5-1.5B (28 layers, hidden size 1536). All weights are held in float32. An early run in bfloat16 produced rounding errors of about a quarter of the effect being measured, and I discarded it.
+
+\paragraph{Data and metric.}
+The metric is mean cross-entropy per token, in nats, on 50 held-out passages of up to 512 tokens. There are four evaluation sets: \wt{} text (the WikiText-2 test split, \citealp{merity2017wikitext}), general web text (held-out documents from FineWeb-Edu, \citealp{penedo2024fineweb}), biomedical abstracts (contexts from PubMedQA, \citealp{jin2019pubmedqa}), and Python code (outputs from a public instruction dataset\footnote{\texttt{iamtarun/python\_code\_instructions\_18k\_alpaca} on the Hugging Face Hub.}). The untouched Qwen2.5-0.5B scores 2.9457, 2.5155, 2.1680 and 0.9500 on these four. Lower is better. A model that predicts uniformly over the vocabulary would score about 11.9.
+
+\paragraph{Uncertainty.}
+For experiments without training I report the change in loss against the untouched model with a 95\% interval from a paired bootstrap over the 50 passages (1000 resamples). Training experiments use 3 seeds unless stated; the seed changes the order of the training data. Final losses differ across seeds by about 0.01.
+
+\paragraph{Shrinking at a matched norm.}
+Each target matrix $W$ is brought to $\gamma\lVert W\rVert_F$ in one of four ways (Figure~\ref{fig:shapes}):
+\begin{align*}
+\text{scale:}\quad & W \leftarrow \gamma W,\\
+\text{subtract:}\quad & W \leftarrow \operatorname{sign}(W)\,\max(|W|-t,\,0),\\
+\text{cap:}\quad & W \leftarrow \operatorname{clip}(W,\,-c,\,c),\\
+\text{cap, top spared:}\quad & \text{as cap, leaving the largest 0.01\% of}\\[-2pt]
+& \text{entries of each matrix unchanged.}
+\end{align*}
+The thresholds $t$ and $c$ are found per matrix by bisection so that every method removes the same norm from every matrix. Measured norm ratios are within 0.0002 of $\gamma$. This matching is what makes the comparison meaningful: without it one method could look worse only because it shrank more. Biases, embeddings and normalization parameters are not touched.
+
+\paragraph{Zeroing, measuring and patching.}
+\emph{Zeroing} sets one entry of one matrix to 0 and changes nothing else. To \emph{measure} a channel I record, with forward hooks, what the MLP of a layer adds to that channel of the residual stream and the value of the channel at the output of a layer, at the first token of each passage. To \emph{patch} a channel I overwrite its value at the output of a layer with the value recorded from a different run of the same passage. Patching a model with its own values changes the loss by exactly 0, which I check each time.
+
+\paragraph{Fine-tuning.}
+Repair experiments train all weights, including the zeroed ones, for 300 steps on the WikiText-2 training split with AdamW, learning rate $10^{-5}$, batch size 8, sequences of 256 tokens, no weight decay, and bfloat16 autocast over float32 weights. Losses on all four evaluation sets are logged at steps 0, 25, 100, 200 and 300.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/k_shapes_def.png}
+\caption{The four ways of shrinking a weight matrix, drawn as functions of the original weight. The dashed line is no change. All four are tuned per matrix to remove the same Frobenius norm.}
+\label{fig:shapes}
+\end{figure*}
+
+\section{How weights are shrunk matters more than how much}
+\label{sec:shape}
+
+I applied each method to all 168 matrices of the pretrained model and measured the loss with no training. Table~\ref{tab:shape} and Figure~\ref{fig:zeroshot} give the result.
+
+\begin{table}[t]
+\caption{Loss increase on \wt{} text after removing a share of the norm of every weight matrix of Qwen2.5-0.5B, with 95\% intervals. No training. Baseline 2.9457.}
+\label{tab:shape}
+\centering
+\small
+\begin{tabular}{@{}lrl@{}}
+\toprule
+Method & Norm removed & Loss increase \\
+\midrule
+Scale & 0.1\% & $-0.0001$ \ci{-0.0002}{0.0000} \\
+ & 1\% & \lossup{0.0008} \ci{-0.0005}{0.0020} \\
+ & 5\% & \lossup{0.0447} \ci{0.0383}{0.0517} \\
+ & 10\% & \lossup{0.2127} \ci{0.1985}{0.2268} \\
+Subtract & 0.1\% & $-0.0002$ \ci{-0.0005}{0.0001} \\
+ & 1\% & \lossup{0.0042} \ci{0.0014}{0.0068} \\
+ & 5\% & \lossup{0.1634} \ci{0.1495}{0.1772} \\
+ & 10\% & \lossup{1.3812} \ci{1.2913}{1.4777} \\
+Cap & 0.1\% & \lossup{3.8255} \ci{3.7385}{3.9135} \\
+ & 1\% & \lossup{5.2026} \ci{4.8725}{5.5366} \\
+ & 5\% & \lossup{5.7221} \ci{5.4968}{5.9669} \\
+ & 10\% & \lossup{6.9301} \ci{6.7181}{7.1600} \\
+Cap, top spared & 0.1\% & \lossup{0.0259} \ci{0.0202}{0.0319} \\
+ & 1\% & \lossup{0.2138} \ci{0.1954}{0.2340} \\
+ & 5\% & \lossup{1.3432} \ci{1.2625}{1.4204} \\
+ & 10\% & \lossup{4.1959} \ci{4.0418}{4.3454} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.72\textwidth]{figures/a_shapes.png}
+\caption{Loss increase on \wt{} text against the share of each matrix's norm removed, for the four methods, in two models. Qwen2.5 error bars are 95\% intervals. Qwen3 has no intervals, and scaling was measured there only at 10\% (\lossup{0.06}).}
+\label{fig:zeroshot}
+\end{figure*}
+
+Three things stand out. First, scaling is the least damaging method at every dose. This is expected in part from the architecture: a network whose blocks are followed by normalization is approximately insensitive to a uniform rescale of its weights, and scaling is the one method that moves along that direction. Second, capping is catastrophic at the smallest dose I tried. Third, sparing the largest 0.01\% of entries of each matrix (36{,}205 weights in total) removes 99.3\% of the capping damage at 0.1\% of norm, 96\% at 1\%, 77\% at 5\% and 39\% at 10\%. So the damage of a small cap is the damage of touching a very small set of large weights. The ordering of the methods is the same on Python code (Appendix~\ref{app:shape}) and in Qwen3-1.7B, where capping at 0.1\% costs \lossup{0.19} and sparing brings it to \lossup{0.012}.
+
+\paragraph{Locating the damage.}
+Capping one matrix type at a time at 0.1\% of norm, only the MLP output matrices matter: \lossup{3.74}, against at most \lossup{0.003} for any other type. Capping one layer's MLP output matrix at a time, layer 2 costs \lossup{0.208} (163 weights change), layer 3 costs \lossup{0.145} (168 weights change), layer 21 costs \lossup{0.042}, and every other layer is within 0.003 of zero. Capping layers 2 and 3 together costs \lossup{3.66}, about ten times the sum of their separate costs, and capping all layers except 2 and 3 costs \lossup{0.057}. Each of these matrices has 4.36 million entries.
+
+\section{Two weights carry most of the damage}
+\label{sec:two}
+
+The largest entry of the layer-2 MLP output matrix is at row 62, column 813, with value $-0.449$. The largest entry of the layer-3 matrix is at row 62, column 2247, with value $-0.520$. I zeroed each alone and both together (Table~\ref{tab:two}, Figure~\ref{fig:two}, left).
+
+\begin{table}[t]
+\caption{Loss increase on \wt{} text from zeroing single weights of Qwen2.5-0.5B. No training.}
+\label{tab:two}
+\centering
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Weights set to zero & Loss increase \\
+\midrule
+Layer 2, entry [62, 813] & \lossup{1.4875} \ci{1.3864}{1.6061} \\
+Layer 3, entry [62, 2247] & \lossup{0.0873} \ci{0.0790}{0.0965} \\
+Both & \lossup{6.9184} \ci{6.7458}{7.0887} \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Other pairs, one weight from each matrix}} \\
+2nd largest of each & \lossup{0.0538} \ci{0.0470}{0.0610} \\
+3rd to 11th largest (9 pairs) & $-0.0004$ to \lossup{0.0002} \\
+Random, same row (10 pairs) & at most \lossup{0.0000} \\
+Random among 1000 largest (10 pairs) & at most \lossup{0.0001} \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Largest weight of other layers, alone}} \\
+Layer 21 (value 0.633) & \lossup{0.0404} \\
+Layer 9 (value 0.605) & $-0.0002$ \\
+Layer 11 (value 0.613) & \lossup{0.0003} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.46\textwidth]{figures/d_two.png}\hfill
+\includegraphics[width=0.50\textwidth]{figures/j_controls.png}
+\caption{Left: loss increase from zeroing the two critical weights alone and together. The dashed bar is the sum of the two separate costs. Right: the same test for other pairs drawn from the same two matrices, on a log scale.}
+\label{fig:two}
+\end{figure*}
+
+Zeroing both weights costs 4.4 times the sum of zeroing each alone. Zeroing the layer-2 weight alone costs as much as scaling every matrix in the model down by 20\%. The controls show that this is specific to these two entries. The pair made of the second-largest entry of each matrix costs \lossup{0.05}, which is 130 times less. Nine further pairs by size, ten random pairs from the same row and ten random pairs among the 1000 largest entries all cost nothing measurable (Figure~\ref{fig:two}, right). Size alone does not identify a critical weight either: the largest entries of the MLP output matrices of layers 9 and 11 are larger than both critical weights and removing them does nothing.
+
+\section{The damage goes through one channel}
+\label{sec:channel}
+
+Both critical weights are in row 62 of their matrix, so both write into channel 62 of the residual stream. Table~\ref{tab:chan} and Figure~\ref{fig:chan} (left) show what each layer's MLP adds to that channel at the first token.
+
+\begin{table}[t]
+\caption{Channel 62 at the first token in Qwen2.5-0.5B with single weights zeroed. Mean over 50 passages. ``Stream'' is the value at the output of layer 3.}
+\label{tab:chan}
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & Loss & Layer 2 & Layer 3 & \\
+Zeroed & increase & writes & writes & Stream \\
+\midrule
+Nothing & 0 & 776.7 & 887.5 & 1667 \\
+Layer-2 weight & \lossup{1.49} & 26.6 & 810.4 & 840 \\
+Layer-3 weight & \lossup{0.09} & 776.7 & 349.6 & 1129 \\
+Both & \lossup{6.92} & 26.6 & 158.7 & 188 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.47\textwidth]{figures/e_channel.png}\hfill
+\includegraphics[width=0.51\textwidth]{figures/p_patch.png}
+\caption{Left: what the MLPs of layers 2 and 3 write into channel 62 at the first token when the critical weights are zeroed, with the resulting loss above each bar. Right: patching channel 62 at the first token at the output of layer 3. Error bars are 95\% intervals.}
+\label{fig:chan}
+\end{figure*}
+
+In the intact model the two layers each write about half of a first-token value of 1667. With one weight removed the channel keeps 50\% or 68\% of that value. With both removed it keeps 11\%. This gives a simple reading of the super-additivity: the two weights are two sources of the same signal, the model tolerates losing about half of it, and it does not tolerate losing nearly all of it.
+
+\paragraph{Layer 3 does not compensate for layer 2.}
+When the layer-2 weight is zeroed, the layer-3 MLP writes slightly \emph{less} into the channel (887.5 to 810.4), and with its own weight also zeroed it writes 158.7 against 349.6 when layer 2 is intact. An earlier version of this test, which capped about 160 weights in a layer instead of zeroing one, showed the opposite: layer 3 writing 1208 against 889 when layer 2 was capped. I reported that as compensation. The cleaner intervention does not support it, and I do not claim it. I do not know why capping gives the opposite sign.
+
+\paragraph{Patching.}
+The table above is a correlation: the signal falls when the loss rises. To test whether the fall is the cause, I overwrote channel 62 at the first token at the output of layer 3 (Table~\ref{tab:patch}, Figure~\ref{fig:chan}, right).
+
+\begin{table}[t]
+\caption{Patching channel 62 at the first token at the output of layer 3 in Qwen2.5-0.5B. Loss increase on \wt{} text against the intact model. No training.}
+\label{tab:patch}
+\centering
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Condition & Loss increase \\
+\midrule
+Intact model, own values & \lossup{0.0000} \\
+Both zeroed, no patch & \lossup{6.9184} \ci{6.7458}{7.0887} \\
+Both zeroed, intact channel 62 & \lossup{0.6175} \ci{0.5763}{0.6578} \\
+Both zeroed, intact channel 490 & \lossup{6.4241} \ci{6.2512}{6.5976} \\
+Intact model, damaged channel 62 & \lossup{5.8785} \ci{5.7151}{6.0366} \\
+\midrule
+Layer 2 zeroed, no patch & \lossup{1.4875} \ci{1.3864}{1.6061} \\
+Layer 2 zeroed, intact channel 62 & \lossup{0.6133} \ci{0.5725}{0.6537} \\
+Intact model, channel 62 from that run & \lossup{0.2569} \ci{0.2335}{0.2806} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Restoring one number at one position removes 91\% of the damage of zeroing both weights. Putting the damaged value into the intact model produces 85\% of it. Patching all positions instead of the first gives the same result to two decimals, and patching a different channel (490, which holds many of the other large weights) does not help. So most of what the two weights do goes through the first-token value of channel 62.
+
+The remaining \lossup{0.61} is the same whether one or both weights are zeroed. This is expected: the layer-3 weight only affects channel 62 of layer 3's output, so the patch removes its whole effect, and what is left is the part of the layer-2 weight's effect that reaches the rest of the network by some other route, for example through what layer 3 computes from the weakened stream. I have not traced it.
+
+\section{Training repairs the loss but not the weights}
+\label{sec:repair}
+
+I zeroed the weights and then fine-tuned all weights on \wt{} text. The zeroed entries are ordinary trainable parameters in this run. Table~\ref{tab:repair} and Figure~\ref{fig:repair} give the result.
+
+\begin{table}[t]
+\caption{Loss before and after 300 steps of fine-tuning on \wt{} text, Qwen2.5-0.5B. Final values are means of 3 seeds.}
+\label{tab:repair}
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Zeroed & \wt{} & General & Code & Biomed. \\
+\midrule
+Nothing & 2.95$\to$2.65 & 2.52$\to$2.71 & 0.95$\to$1.01 & 2.17$\to$2.33 \\
+Layer 2 & 4.43$\to$2.67 & 4.06$\to$2.81 & 1.80$\to$1.20 & 3.90$\to$2.41 \\
+Both & 9.86$\to$2.69 & 9.92$\to$3.12 & 10.02$\to$3.06 & 9.98$\to$2.62 \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Gap to the undamaged model after training}} \\
+Layer 2 & 0.02 & 0.10 & 0.19 & 0.07 \\
+Both & 0.04 & 0.41 & 2.05 & 0.29 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.50\textwidth]{figures/f_heal.png}\hfill
+\includegraphics[width=0.47\textwidth]{figures/g_domains.png}
+\caption{Left: loss before and after 300 fine-tuning steps on \wt{} text, on the trained domain and on Python code, which is never trained on. Each line is the mean of 3 seeds. Right: final loss minus the undamaged model's final loss in each domain.}
+\label{fig:repair}
+\end{figure*}
+
+\paragraph{The loss recovers on the trained domain.}
+With both weights zeroed the model starts at 9.86 on \wt{} text and ends at 2.6939 (seeds: 2.6887, 2.7002, 2.6927). An undamaged model trained the same way ends at 2.6532. The gap of 0.04 is about four times the spread across seeds, so it is real, and it is small next to the 6.92 that was lost.
+
+\paragraph{The weights do not come back.}
+Table~\ref{tab:weights} tracks the two zeroed entries and the first-token value of channel 62 during training. Both entries stay within 0.0004 of zero. The signal stays between 50 and 215 against about 1650 in the undamaged model, and does not trend back up. The model reaches a normal loss on \wt{} text without the two weights and without the signal they produced.
+
+\begin{table}[t]
+\caption{The two zeroed weights and the first-token value of channel 62 at the output of layer 3 during fine-tuning (both weights zeroed, mean of 3 seeds, signal on 5 passages). The original weights are $-0.449$ and $-0.520$. In undamaged runs the signal goes from 1683 to about 1605.}
+\label{tab:weights}
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Step & 0 & 25 & 100 & 300 \\
+\midrule
+Layer-2 weight & 0 & $-0.00016$ & $-0.00021$ & $-0.00021$ \\
+Layer-3 weight & 0 & $-0.00020$ & $-0.00029$ & $-0.00032$ \\
+Channel-62 signal & 194 & 158 & 91 & 132 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+There is an important caveat to ``do not come back''. With Adam at learning rate $10^{-5}$, a parameter can move by at most about $10^{-5}$ per step, or 0.003 in 300 steps. Regrowing to $-0.449$ was not possible in this run whatever the gradients wanted. I ran one seed at ten times the learning rate, where the bound is 0.03. The zeroed entries ended at $-0.0009$ and $-0.0013$, far below the bound. But that learning rate was too high for this setup: the undamaged model's loss on \wt{} text rose from 2.95 to 3.27, and its channel-62 signal swung between 941 and 2189. I treat that run as a weak test and not as evidence that regrowth does not happen.
+
+\paragraph{The repair is narrower than the damage.}
+Fine-tuning on \wt{} text makes every model slightly worse on the other three domains, including the undamaged one (first row of Table~\ref{tab:repair}). The comparison that matters is the gap to the undamaged model after the same training. For the model with both weights zeroed that gap is 0.04 on \wt{} text, 0.41 on general web text, 0.29 on biomedical abstracts and 2.05 on Python code. The code loss also varies the most across seeds (2.90, 3.18, 3.10). So fine-tuning builds a workaround that serves the data it was trained on. It does not restore what the two weights provided to the model as a whole.
+
+\section{A larger model: the same channel, spread over more weights}
+\label{sec:second}
+
+\paragraph{Qwen3-1.7B.}
+Capping one layer's MLP output matrix at a time at 0.1\% of norm, layer 2 costs \lossup{0.132} \ci{0.118}{0.145}, layer 27 costs \lossup{0.019}, and every other layer is within 0.003 of zero. Capping all of them together costs \lossup{0.111}, no more than layer 2 alone. So this model has one sensitive layer and no super-additive pair at the level of capping. I did not zero single weights or search by activation in this model.
+
+\paragraph{Qwen2.5-1.5B, searching by size.}
+I zeroed the largest entry of each of the 28 MLP output matrices, one at a time. Every one changed the loss by between $-0.0002$ and \lossup{0.0003} (baseline 2.6108). Pairs among the four ``most costly'' layers cost 1.01 to 1.03 times the sum of the singles. By this search the larger model has no critical weight at all.
+
+\paragraph{Qwen2.5-1.5B, searching by activation.}
+The size-based search asks the wrong question. I instead looked for the residual channel with the largest first-token value at mid-depth and traced which MLPs write it. The channel is 408, with a first-token value of about $-6750$. Table~\ref{tab:big} shows where it comes from.
+
+\begin{table}[t]
+\caption{Channel 408 at the first token in Qwen2.5-1.5B (mean of 50 passages). Attention and all other parts of each layer write less than 3.}
+\label{tab:big}
+\centering
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Layer & MLP writes & Stream after layer \\
+\midrule
+0 & 0.3 & 0.6 \\
+1 & $-3044$ & $-3044$ \\
+2 & $-3414$ & $-6458$ \\
+3 & $-118$ & $-6577$ \\
+4 to 25 & each below 90 in size & $-6644$ to $-6756$ \\
+26 & \lossup{6632} & $-104$ \\
+27 & \lossup{88} & $-15$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The pattern matches the small model: two adjacent early MLPs, here layers 1 and 2, each write about half of a very large first-token value into one channel. A late layer then removes it, which I did not check for in the small model. Inside each writing layer I ranked the entries of row 408 by weight times input activation. In layer 1 the top three entries contribute $-1657$, $-782$ and $-424$ of the $-3044$. In layer 2 the top five contribute $-1072$, $-777$, $-736$, $-548$ and $-283$ of the $-3414$. These entries have sizes of about 0.38 and rank between 12th and 33rd in their matrix by size, which is why the size-based search missed them. So the write is carried by roughly three to five weights per layer in the larger model, where one weight per layer dominates in the smaller one.
+
+Zeroing the top contributing weight of layer 2 costs \lossup{0.0325} \ci{0.0256}{0.0395}, and zeroing the top five costs \lossup{0.0516} \ci{0.0414}{0.0618}. These are about 100 times the effect of the largest-by-size weights and about 50 times smaller than the layer-2 weight in the small model.
+
+\paragraph{Zeroing both writing layers.}
+The test that matches the two-weight experiment in the small model is to remove the writers in layers 1 and 2 together (Table~\ref{tab:l12}).
+
+\begin{table*}[t]
+\caption{Zeroing the weights that write channel 408 in layers 1 and 2 of Qwen2.5-1.5B. Loss increase on \wt{} text with 95\% intervals, and first-token values in channel 408 (mean of 50 passages). No training.}
+\label{tab:l12}
+\centering
+\small
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Zeroed & Loss increase & Layer 1 writes & Layer 2 writes & Stream after layer 2 \\
+\midrule
+Nothing & 0 & $-3044$ & $-3414$ & $-6458$ \\
+Top weight, layer 1 & \lossup{0.042} \ci{0.034}{0.051} & $-1387$ & $-3673$ & $-5061$ \\
+Top weight, layer 2 & \lossup{0.033} \ci{0.026}{0.040} & $-3044$ & $-2342$ & $-5386$ \\
+Both top weights & \lossup{0.050} \ci{0.041}{0.060} & $-1387$ & $-2491$ & $-3879$ \\
+Top 5, layer 1 & \lossup{0.052} \ci{0.041}{0.064} & $-79$ & $-3238$ & $-3318$ \\
+Top 5, layer 2 & \lossup{0.052} \ci{0.041}{0.062} & $-3044$ & $2$ & $-3042$ \\
+Top 5, both layers & \lossup{0.092} \ci{0.073}{0.110} & $-79$ & $7$ & $-73$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Zeroing ten weights removes 99\% of the first-token value of channel 408, and the loss rises by 0.09. In the small model, removing 89\% of the corresponding value raised the loss by 6.92. The combination is also not super-additive here: both top weights together cost 0.67 times the sum of the singles, and the two sets of five together cost 0.88 times the sum. Patching at the first token at the output of layer 2 gives the same causal picture as in the small model, at a much smaller scale: with the ten weights zeroed, restoring the intact value of channel 408 brings the increase from \lossup{0.0917} to \lossup{0.0122} \ci{0.0061}{0.0187} (87\% removed), a control channel (409) leaves it at \lossup{0.0917}, and putting the damaged value into the intact model costs \lossup{0.0835} \ci{0.0654}{0.0997} (91\% reproduced).
+
+So the larger model builds the same kind of first-token value in the same way, and that value is again what the zeroed weights act through, but the model depends on it far less. I do not know why. This model has at least two other first-token channels of similar size (520 and 940, with values of about 5400 and 4900), which I did not touch; one possibility is that the function is spread across several channels as well as several weights. That is a guess. The response of layer 2 to a weakened layer 1 is also mixed: with the top layer-1 weight zeroed, layer 2 writes more ($-3673$ against $-3414$), and with the top five zeroed it writes less ($-3238$). I draw no conclusion about compensation from two points of opposite sign.
+
+
+\section{The original question: does a shrink help later training?}
+\label{sec:other}
+
+\paragraph{No shrink improved fine-tuning.}
+For each method I shrank the pretrained model once and then fine-tuned for 300 steps on \wt{} text, with 3 seeds (Figure~\ref{fig:other}, left; full table in Appendix~\ref{app:probe}). The unshrunk model ends lowest on \wt{} text and on general web text in every seed (2.6535 and 2.7120). Scaling by 0.9 ends at 2.6631 and 2.7637, scaling by 0.8 at 2.6995 and 2.8885, and subtracting to a norm ratio of 0.8 at 2.9706 and 3.3534. Capping at 0.1\% of norm, which starts at 6.77, recovers to 2.7104 on \wt{} text but stays 0.19 worse on general text and 0.35 worse on code. A continuous shrink spread over the 300 steps ends within 0.02 of a single shrink of the same total size. I also measured the norm of the weight matrices during fine-tuning without any shrink: it does not change (the ratio to the starting norm is 1.0000 after 300 steps). The sleep hypothesis is about undoing growth that learning causes. In this setting there was no growth to undo, so the premise of the original question was not met.
+
+\paragraph{Is a shrink only a learning-rate change?}
+I shrank the query and key projections (weights and biases) by 0.8 and compared with leaving them alone and raising their learning rate by $1/0.8$ (Figure~\ref{fig:other}, right). Attention scores depend on the product of queries and keys, so multiplying queries by 1.25 and keys by 0.8 changes the size of both matrices and leaves the output of the model exactly unchanged. That rescale trains like its matched learning-rate control: final \wt{} losses within 0.0003 in every seed. A plain shrink of queries and keys changes the output (\lossup{0.196} before training) and ends 0.017 worse than the learning-rate control when all weights are trained and 0.049 worse when only queries and keys are trained. In Qwen3-1.7B, which normalizes queries and keys so that the shrink leaves the output unchanged, the shrink matches its control within 0.0003. So a change of weight size that preserves the function acts like a learning-rate change, as the theory predicts, and a shrink that changes the function is that plus damage. The two models differ in more than normalization, so the cross-model contrast is suggestive only; the within-model symmetry test is the clean one.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.49\textwidth]{figures/b_train.png}\hfill
+\includegraphics[width=0.49\textwidth]{figures/c_qk.png}
+\caption{Left: \wt{} loss after 300 fine-tuning steps following each kind of shrink. Dots are seeds, bars are means, and the dotted line is the unshrunk model. Right: final \wt{} loss of a query/key rescale minus its matched learning-rate control. Dots are seeds.}
+\label{fig:other}
+\end{figure*}
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{A plain-language account.}
+Early in the network, two MLP layers write a very large constant into one coordinate of the residual stream at the first position of the sequence. In the small model one weight in each layer is responsible for most of that layer's share. Later computation depends on the constant being there. Remove one source and enough is left. Remove both and the model's predictions collapse at every position, although the value that changed is at the first position only. Put the constant back by hand and the model works again. Fine-tuning does not put the constant back. It finds another way to produce good predictions on the text it is shown, and that other way does not carry over to text it is not shown.
+
+\paragraph{What the evidence shows and what I am inferring.}
+The measurements establish the super-additive cost, the specificity to these two weights, the shared channel, the patching result, the recovery of the trained-domain loss, the weights staying near zero at this learning rate, and the gap on other domains. Three statements in the account above are interpretation. First, ``later computation depends on the constant'': the patching test shows the value is sufficient and nearly necessary for normal loss, and I have not shown which later components read it or what they use it for. \citet{sun2024massive} argue that such activations act like fixed bias terms that attention attends to; that would fit, and I have not tested it here. Second, ``another way'': I have not looked at what changes inside the model during repair. Third, the threshold-like dependence on the amount of signal rests on four points (100\%, 68\%, 50\% and 11\% of the signal) and is not a measured curve.
+
+\paragraph{The small model and the larger one.}
+The two models agree on the mechanism and disagree on how much it matters. In both, two adjacent early MLPs write a large first-token value into one channel, and patching that value accounts for 85 to 91\% of the damage caused by zeroing the weights that write it. In the 0.5B model the damage is 6.92 nats. In the 1.5B model it is 0.09. I can think of three explanations and have tested none: the larger model spreads the function over several channels; the larger model has other components that do not need the value; or the particular channel I picked in the larger model is not the one that matters. The practical point for anyone reading the headline result is that it should not be assumed to hold at larger scale.
+
+\paragraph{Why the repair might be narrow.}
+One hypothesis is that the constant supports a general mechanism that all inputs use, and that fine-tuning on one distribution learns distribution-specific substitutes at a learning rate too small to rebuild the general one. A second is that 300 steps is simply too few. Both predict that longer or broader training closes the gap; they differ on whether the weights regrow. I have not run the experiment that separates them.
+
+\paragraph{Relation to the sleep hypothesis.}
+The shrinking results say that a transformer tolerates a uniform rescale and does not tolerate interference with a few large weights. That is consistent with the claim that relative structure is what matters, in a trivial sense: normalization makes the network nearly invariant to uniform scale. It does not support the stronger claim that proportional downscaling is useful, because no shrink helped later training and the weights did not grow.
+
+\section{Limitations}
+\label{sec:limits}
+
+\begin{itemize}
+\item \textbf{One model for the main results.} The two-weight interaction, the patching result and the repair experiments are from Qwen2.5-0.5B only. Qwen3-1.7B shows one sensitive layer and no pair. Qwen2.5-1.5B shows the same kind of channel and the same causal role for it, but removing it costs 0.09 nats and there is no super-additivity (Section~\ref{sec:second}). The dramatic fragility is, so far, a property of the smallest model.
+\item \textbf{One metric.} Everything is cross-entropy on 50 passages per domain. I did not measure generation quality or any downstream task. A loss of 9.9 certainly means broken output, and a loss gap of 0.04 may or may not be visible in generated text.
+\item \textbf{First token only.} I measure and patch the channel at the first token at the output of one layer. I have not traced which later layers read it.
+\item \textbf{Regrowth is untested where it is possible.} At learning rate $10^{-5}$ the weights could not have regrown in 300 steps. The run at $10^{-4}$ was unstable and has one seed.
+\item \textbf{Short training.} 300 steps on one corpus at one batch size. The narrowness of the repair may shrink with more steps or more varied data.
+\item \textbf{Two GPUs.} The one-weight repair runs and one undamaged seed were run on an L4 with batches of 8. The two-weight runs and the other undamaged seeds were run on a T4 with each batch split into four pieces of 2 and gradients accumulated. Undamaged runs agree across the two setups within 0.003 on every domain. The two-weight model with the same seed differed by 0.003 on \wt{} text and by up to 0.06 on the other domains. Off-domain numbers for the damaged model are therefore less stable than its trained-domain loss.
+\item \textbf{Small samples in places.} The signal during training is measured on 5 passages. Query/key controls use 2 seeds. Qwen3 results have no intervals.
+\item \textbf{Literature.} I have not read \citet{yu2024superweight}, \citet{sun2024massive} or the spiking-network papers closely enough to rule out overlap with specific experiments here.
+\item \textbf{Claims withdrawn during the project.} Two statements I made from early data did not survive better tests: that layer 3 compensates for a damaged layer 2 (Section~\ref{sec:channel}), and that the channel signal falls steadily during repair, which came from reading one plot and is not what three seeds show (Table~\ref{tab:weights}). I list them because results from the same pipeline that have not yet been re-tested deserve the same suspicion.
+\end{itemize}
+
+\section{Next steps}
+\label{sec:next}
+
+In order of how much each would change the paper:
+
+\begin{enumerate}
+\item \textbf{Why the larger model is not fragile.} In Qwen2.5-1.5B, remove the other large first-token channels (520 and 940) together with 408 and see whether the loss then collapses. If it does, the function is spread over channels. If it does not, the larger model does not rely on these values the way the small one does. No training is needed.
+\item \textbf{A proper regrowth test.} Find a learning rate between $10^{-5}$ and $10^{-4}$ at which the undamaged model still improves, train for longer, and track the zeroed weights and the signal. If the loss recovers, the gap on other domains closes and the weights stay at zero, the workaround is general. If the weights regrow, the model has a preferred solution it returns to.
+\item \textbf{Who reads the channel.} Patch the first-token value at successive layers and ablate attention to the first position, to find the components that depend on it.
+\item \textbf{A dose-response curve.} Scale the two weights jointly from 1 to 0 and plot loss against the remaining signal, to replace the four-point threshold story with a curve.
+\item \textbf{Broader repair data.} Fine-tune the damaged model on a mixture of the four domains and see whether the gap on code closes.
+\item \textbf{A downstream metric.} Add at least one generation or task metric so that loss gaps can be read in terms of behavior.
+\item \textbf{More model families.} Repeat the activation-first search on a model outside the Qwen family.
+\end{enumerate}
+
+\section*{Impact statement}
+This paper studies how a small language model responds to the removal of individual weights. The work is diagnostic. I do not see a direct path from it to harm. A better understanding of which parameters a model depends on is relevant to quantization, pruning and model editing, where damaging such parameters by accident is a known risk.
+
+\section*{Acknowledgements}
+I thank Deqing Sun for mentoring this project.
+
+\bibliography{refs}
+\ifhaveicml
+\bibliographystyle{icml2025}
+\else
+\bibliographystyle{plainnat}
+\fi
+
+\newpage
+\appendix
+\onecolumn
+
+\section{Shrink methods on Python code and in Qwen3-1.7B}
+\label{app:shape}
+
+\begin{table}[h]
+\caption{Loss increase on Python code (baseline 0.9500) after removing a share of the norm of every weight matrix of Qwen2.5-0.5B, with 95\% intervals. No training.}
+\centering
+\small
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Method & 0.1\% & 1\% & 5\% & 10\% \\
+\midrule
+Scale & $-0.0002$ \ci{-0.0003}{-0.0001} & $-0.0006$ \ci{-0.0019}{0.0009} & \lossup{0.0317} \ci{0.0159}{0.0531} & \lossup{0.1635} \ci{0.1123}{0.2366} \\
+Subtract & $-0.0002$ \ci{-0.0004}{0.0000} & \lossup{0.0024} \ci{-0.0003}{0.0052} & \lossup{0.1334} \ci{0.0892}{0.2000} & \lossup{0.7543} \ci{0.6629}{0.8692} \\
+Cap & \lossup{5.3423} \ci{5.1512}{5.5261} & \lossup{7.6312} \ci{7.2832}{7.9821} & \lossup{6.8588} \ci{6.6193}{7.1089} & \lossup{9.1527} \ci{8.8406}{9.4646} \\
+Cap, top spared & \lossup{0.0138} \ci{0.0106}{0.0167} & \lossup{0.1380} \ci{0.1138}{0.1711} & \lossup{1.0107} \ci{0.8903}{1.1451} & \lossup{3.8110} \ci{3.5683}{4.0194} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\caption{Loss increase in Qwen3-1.7B-Base on \wt{} text (Python code in parentheses). No training, no intervals. In this model 143{,}646 weights are spared. Scaling was measured only at 10\%.}
+\centering
+\small
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Method & 0.1\% & 1\% & 5\% & 10\% \\
+\midrule
+Scale & not measured & not measured & not measured & \lossup{0.059} (\lossup{0.031}) \\
+Subtract & \lossup{0.0002} (\lossup{0.0005}) & \lossup{0.014} (\lossup{0.011}) & \lossup{0.189} (\lossup{0.107}) & \lossup{0.735} (\lossup{0.388}) \\
+Cap & \lossup{0.194} (\lossup{0.124}) & \lossup{1.670} (\lossup{0.795}) & \lossup{4.873} (\lossup{4.041}) & \lossup{8.387} (\lossup{8.266}) \\
+Cap, top spared & \lossup{0.012} (\lossup{0.003}) & \lossup{0.115} (\lossup{0.064}) & \lossup{0.605} (\lossup{0.368}) & \lossup{1.474} (\lossup{1.057}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Fine-tuning after a shrink: all conditions}
+\label{app:probe}
+
+\begin{table}[h]
+\caption{Loss after 300 fine-tuning steps on \wt{} text, Qwen2.5-0.5B, starting from the pretrained model with one shrink applied. Mean of 3 seeds, with the three \wt{} values in parentheses. ``LR boost $g$'' raises the learning rate of the weight matrices by $1/g$ with no shrink. ``Continuous $g$'' multiplies the matrices by $g^{1/300}$ after every step. ``Cap 0.1\%, top spared'' and ``Cap 10\%, top spared'' start at 2.97 and 7.14.}
+\centering
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Condition & \wt{} & General \\
+\midrule
+No shrink & 2.6535 (2.6435, 2.6611, 2.6560) & 2.7120 \\
+LR boost 0.95 & 2.6552 (2.6457, 2.6627, 2.6571) & 2.7218 \\
+LR boost 0.9 & 2.6569 (2.6465, 2.6658, 2.6584) & 2.7266 \\
+LR boost 0.8 & 2.6628 (2.6533, 2.6716, 2.6636) & 2.7461 \\
+Scale 0.95 & 2.6561 (2.6471, 2.6646, 2.6565) & 2.7323 \\
+Scale 0.9 & 2.6631 (2.6508, 2.6746, 2.6640) & 2.7637 \\
+Scale 0.8 & 2.6995 (2.6848, 2.7152, 2.6985) & 2.8885 \\
+Continuous 0.95 & 2.6581 (2.6483, 2.6672, 2.6589) & 2.7312 \\
+Continuous 0.9 & 2.6688 (2.6597, 2.6781, 2.6687) & 2.7670 \\
+Continuous 0.8 & 2.7195 (2.7074, 2.7274, 2.7237) & 2.8911 \\
+Subtract 0.95 & 2.6729 (2.6703, 2.6768, 2.6716) & 2.7542 \\
+Subtract 0.9 & 2.7198 (2.7074, 2.7286, 2.7233) & 2.8635 \\
+Subtract 0.8 & 2.9706 (2.9284, 2.9512, 3.0321) & 3.3534 \\
+Cap 0.1\% & 2.7104 (2.6985, 2.7177, 2.7149) & 2.9032 \\
+Cap 0.1\%, top spared & 2.6544 (2.6458, 2.6622, 2.6551) & 2.7181 \\
+Cap 10\%, top spared & 2.9427 (2.9426, 2.9480, 2.9376) & 3.3292 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Query and key controls}
+\label{app:qk}
+
+\begin{table}[h]
+\caption{Query/key controls. ``Shrink'' multiplies query and key weights and biases by 0.8. ``LR boost'' divides their learning rate by 0.8 with no shrink. ``Symmetry rescale'' multiplies queries by 1.25 and keys by 0.8. Its control uses unscaled weights with the query learning rate divided by 1.25 and the key learning rate multiplied by 1.25. Final losses after 300 steps on \wt{} text for the two seeds shown.}
+\centering
+\small
+\begin{tabular}{@{}llllll@{}}
+\toprule
+Model & Trained & Condition & Change at step 0 & \wt{} end & General end \\
+\midrule
+Qwen2.5-0.5B & all weights & none & 0 & 2.6611, 2.6560 & 2.7120, 2.7090 \\
+ & & shrink 0.8 & \lossup{0.19559} & 2.6785, 2.6728 & 2.7834, 2.7817 \\
+ & & LR boost & 0 & 2.6619, 2.6546 & 2.7135, 2.7101 \\
+ & & symmetry rescale & 0.00000 & 2.6608, 2.6540 & 2.7141, 2.7083 \\
+ & & symmetry control & 0 & 2.6611, 2.6538 & 2.7124, 2.7090 \\
+\midrule
+Qwen2.5-0.5B & queries, keys & none & 0 & 2.8146, 2.8176 & 2.5222, 2.5235 \\
+ & & shrink 0.8 & \lossup{0.19559} & 2.8521, 2.8558 & 2.6065, 2.6066 \\
+ & & LR boost & 0 & 2.8031, 2.8064 & 2.5234, 2.5250 \\
+\midrule
+Qwen3-1.7B & queries, keys & none & 0 & 2.4338, 2.4310 & 2.3039, 2.3033 \\
+ & & shrink 0.8 & 0.00000 & 2.4269, 2.4250 & 2.3046, 2.3038 \\
+ & & LR boost & 0 & 2.4266, 2.4252 & 2.3046, 2.3038 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Repair runs: individual seeds}
+\label{app:repair}
+
+\begin{table}[h]
+\caption{Final losses after 300 fine-tuning steps on \wt{} text, Qwen2.5-0.5B. T4 runs split each batch of 8 into four pieces of 2 with accumulated gradients. Biomedical loss was not logged for two of the early L4 runs.}
+\centering
+\small
+\begin{tabular}{@{}lllllll@{}}
+\toprule
+Zeroed & Seed & GPU & \wt{} & General & Code & Biomed. \\
+\midrule
+Nothing & 0 & L4 & 2.6435 & 2.7149 & 1.0075 & 2.3399 \\
+Nothing & 1 & T4 & 2.6613 & 2.7096 & 1.0048 & 2.3273 \\
+Nothing & 2 & T4 & 2.6548 & 2.7056 & 1.0092 & 2.3258 \\
+Nothing & 1 & L4 & 2.6611 & 2.7120 & 1.006 & not logged \\
+Nothing & 2 & L4 & 2.6560 & 2.7090 & 1.009 & not logged \\
+Layer 2 & 0 & L4 & 2.6635 & 2.8103 & 1.1982 & 2.4194 \\
+Layer 2 & 1 & L4 & 2.6840 & 2.8032 & 1.1877 & 2.3978 \\
+Layer 2 & 2 & L4 & 2.6687 & 2.8022 & 1.2018 & 2.3992 \\
+Both & 0 & T4 & 2.6887 & 3.1274 & 2.8973 & 2.5980 \\
+Both & 1 & T4 & 2.7002 & 3.1123 & 3.1794 & 2.6172 \\
+Both & 2 & T4 & 2.6927 & 3.1087 & 3.1049 & 2.6548 \\
+Both & 0 & L4 & 2.6921 & 3.0716 & 2.8397 & 2.5586 \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Learning rate $10^{-4}$, seed 0, T4}} \\
+Nothing & 0 & T4 & 3.2658 & 4.1855 & 2.6791 & 3.7337 \\
+Both & 0 & T4 & 3.1268 & 3.8278 & 1.9298 & 3.4129 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The means in Table~\ref{tab:repair} use the first three rows for the undamaged model, the three L4 rows for the one-weight model, and the three T4 rows for the two-weight model.
+
+\section{Reproducibility notes}
+\label{app:repro}
+
+All experiments ran in Google Colab notebooks on a single GPU (L4 or T4). Model weights were loaded from the Hugging Face Hub (\texttt{Qwen/Qwen2.5-0.5B}, \texttt{Qwen/Qwen2.5-1.5B}, \texttt{Qwen/Qwen3-1.7B-Base}) in float32. Each evaluation set is 50 held-out passages truncated to 512 tokens; the exact selection is in the notebook code. The bootstrap uses a fixed seed. Training data order is a fixed permutation per seed. Each two-weight repair run took 18 minutes on a T4. The code for every cell, the result notes and the raw result files are in the project repository.
+
+\end{document}

@@ -93,3 +93,7 @@ UPSTREAM.md     what was vendored, from which commit
 - [ ] Seeds and analysis
 
 See `notes/edit_map.md` for where each change goes.
+
+## Update, 2 Dec 2026
+
+The experiments moved from the from-scratch trainer described above to Qwen2.5-0.5B on Colab, and the question moved from weight shrinking to two critical weights. See `notes/results/SUMMARY_2026-12-02.md` for the current findings, `poster/` for the course poster, `paper/` for the draft write-up, and `notebook_02_cells/` for the code of the latest notebook cells. The plan and checklist above are the original October design and are kept for the record.
