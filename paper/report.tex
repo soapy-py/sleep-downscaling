@@ -1,0 +1,277 @@
+% Two Weights, One Channel: how a small transformer breaks and recovers
+% 4-page two-column report for CS 2823R, 11 December 2026. Appendix does not count.
+\documentclass{article}
+\usepackage[letterpaper,top=0.8in,bottom=0.8in,left=0.7in,right=0.7in,columnsep=0.25in]{geometry}
+\usepackage{times}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage[round]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\setlength{\textfloatsep}{8pt plus 2pt}
+\setlength{\floatsep}{6pt plus 2pt}
+\setlength{\dbltextfloatsep}{8pt plus 2pt}
+\setlength{\emergencystretch}{2.5em}
+\newcommand{\wt}{Wikipedia}
+\newcommand{\up}[1]{$+#1$}
+
+\begin{document}
+\twocolumn[
+\begin{center}
+{\Large\bfseries Two Weights, One Channel: How a Small Transformer Breaks\\[2pt] and Recovers When Its Critical Weights Are Removed\par}
+\vspace{0.5em}
+{\large Sophie Chen\par}
+\vspace{0.15em}
+{\normalsize Harvard College. CS 2823R course project, Fall 2026.\par}
+\vspace{0.9em}
+\end{center}
+]
+
+\begin{abstract}
+\noindent
+I started with a sleep-inspired question: if the total amount of shrinking is fixed, does the way a transformer's weights are shrunk matter? In Qwen2.5-0.5B it does. Scaling every weight down is nearly free, while capping the largest weights at the same total amount raises the loss on held-out \wt{} text from 2.95 to 6.77. The damage traces to two single weights in the MLP output matrices of layers 2 and 3. Zeroing both costs 6.92 nats, 4.4 times the sum of zeroing each, and both act through one residual channel at the first token: restoring that one value removes 91\% of the damage. I then asked what fine-tuning repairs once the weights are gone. \wt{} loss returns to within 0.04 of an undamaged model trained the same way, but the weights and the channel stay near zero, the model stays more than 1.4 nats worse on Python code, and it scores 11 points lower on ARC-Easy and 14 lower on LAMBADA. Distilling from the undamaged model, training for 2000 steps and protecting key weights while disturbing the rest do not close these gaps. Training on code as well closes most of the code gap, but the task scores stay 9 points lower. Removing the two whole neurons instead does far less damage and recovers almost fully. OLMo-1B, where one weight breaks the model, shows the same pattern at a smaller size. A low loss after repair hides lost capability.
+\end{abstract}
+
+\section{Introduction}
+
+A few weights in a language model matter far more than the rest. Zeroing one weight in an early MLP layer can raise perplexity by about a thousand times \citep{yu2024superweight}. These ``super weights'' produce very large values at the first token in a few channels, which act like fixed biases \citep{sun2024massive}. Models also get harder to retrain the longer they are trained \citep{springer2025overtrained}, and training only the super weights after removing them fails \citep{subramanian2026super}.
+
+The brain faces a related problem. The synaptic homeostasis hypothesis says learning strengthens synapses during the day and sleep scales them all down together, so strong synapses stay strong relative to weak ones \citep{tononi2014sleep}. Transformers already shrink weights during training through weight decay, but there are many ways to remove the same amount of weight. I asked whether the shape of a shrink matters, found that one shape breaks the model, and followed the damage to two weights.
+
+This report follows those weights. Section~\ref{sec:two} finds them and Section~\ref{sec:chan} shows that their effect runs through one value. Section~\ref{sec:repair} asks what fine-tuning repairs, with plain training, distillation, longer training, structured pruning and freezing. Section~\ref{sec:protect} tests protecting key weights while disturbing the rest, and Section~\ref{sec:second} repeats the main test on OLMo-1B and a larger Qwen. Super weights and massive activations are prior work. What I add is how two such weights interact, a patching test that ties the damage to one value, and evidence that fine-tuning restores loss without restoring capability.
+
+\section{Setup}
+\label{sec:setup}
+
+\textbf{Model.} Qwen2.5-0.5B base \citep{qwen2025qwen25}: 24 layers, hidden size 896, 494M weights, held in float32. Row $i$ of an MLP output matrix writes into channel $i$ of the residual stream. Qwen2.5-1.5B and Qwen3-1.7B \citep{qwen2025qwen3} serve as checks.
+
+\textbf{Metric.} Mean cross-entropy per token (nats) on 50 held-out passages from each of four kinds of text: \wt{} (WikiText-2 test, \citealp{merity2017wikitext}), general web text (FineWeb-Edu, \citealp{penedo2024fineweb}), biomedical abstracts (PubMedQA, \citealp{jin2019pubmedqa}) and Python code. The untouched model scores 2.95, 2.52, 2.17 and 0.95. Intervals are 95\% paired bootstraps over passages. I also score ARC-Easy (500 questions), LAMBADA (1000 passages, exact last word) and the share of repeated 4-grams in 100-token greedy continuations.
+
+\textbf{Shrinking.} Each attention and MLP matrix is brought to the same fraction of its norm by scaling, by subtracting a constant from every weight's size, or by capping the largest weights. Thresholds are set per matrix so every method removes exactly the same norm (Appendix~\ref{app:shape}).
+
+\textbf{Training.} All weights, including zeroed ones, are trained for 300 steps on WikiText-2 train with AdamW, learning rate $10^{-5}$, batch 8 of 256 tokens, no weight decay. Repair results in Table~\ref{tab:repair} use 3 seeds; seeds differ by about 0.01 on \wt{}. Runs used T4 and L4 GPUs, and every comparison uses runs from one GPU (Appendix~\ref{app:hw}).
+
+\section{Two weights carry the damage}
+\label{sec:two}
+
+At 0.1\% of norm removed, scaling and subtracting cost nothing measurable, while capping costs \up{3.83} (full sweep in Appendix~\ref{app:shape}). Sparing the largest 0.01\% of weights in each matrix (36{,}205 weights) removes 99\% of the capping damage, so the damage sits in very few weights. Capping one matrix type at a time points to the MLP output matrices, and capping one layer at a time points to layers 2 and 3.
+
+The largest entry in each of those two matrices is in row 62: $-0.449$ in layer 2 and $-0.520$ in layer 3. Table~\ref{tab:two} shows what zeroing them does.
+
+\begin{table}[t]
+\caption{Loss increase on \wt{} text from zeroing single weights. No training. Baseline 2.95.}
+\label{tab:two}
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Weights set to zero & Loss increase \\
+\midrule
+Layer 2, entry [62, 813] & \up{1.49} [1.39, 1.61] \\
+Layer 3, entry [62, 2247] & \up{0.09} [0.08, 0.10] \\
+Both & \up{6.92} [6.75, 7.09] \\
+\midrule
+2nd largest of each & \up{0.05} \\
+3rd to 11th largest (9 pairs) & at most \up{0.0002} \\
+Random pairs (20) & at most \up{0.0001} \\
+Largest weight, layers 9 and 11 & at most \up{0.0003} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Zeroing both costs 4.4 times the sum of zeroing each alone. The effect is specific to these two entries. The next-largest pair costs 130 times less, and other large weights, including bigger ones in layers 9 and 11, cost nothing. Size alone does not make a weight critical.
+
+\section{The damage runs through one channel}
+\label{sec:chan}
+
+Both weights sit in row 62, so both write into channel 62 at the first token. In the intact model, layers 2 and 3 each write about half of a value of 1667. Zeroing one weight leaves 50\% or 68\% of it. Zeroing both leaves 11\% (Appendix~\ref{app:chan}).
+
+To test cause and not just correlation, I overwrote channel 62 at the first token after layer 3 with its value from another run (Figure~\ref{fig:main}, left). Restoring the healthy value in the damaged model removes 91\% of the damage. Putting the damaged value into the healthy model produces 85\% of it. Restoring an unrelated channel (490) removes 7\%. So most of what the two weights do goes through one number at one position. The remaining \up{0.61} is not explained by this channel, and I have not traced it.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.44\textwidth]{figures/p_patch.png}\hfill
+\includegraphics[width=0.52\textwidth]{figures/g_domains.png}
+\caption{Left: patching channel 62 at the first token after layer 3. ``Restored'' puts back the healthy value; channel 490 is a control. Right: final loss minus the undamaged model's final loss in each kind of text, after 300 steps of training on \wt{} only (3 seeds).}
+\label{fig:main}
+\end{figure*}
+
+\section{Repair depends on how the model was damaged}
+\label{sec:repair}
+
+\textbf{Plain repair.} After zeroing both weights, 300 steps of training bring the \wt{} loss from 9.86 to 2.69, against 2.65 for an undamaged model trained the same way (Table~\ref{tab:repair}). The two weights stay within 0.0004 of zero, and channel 62 stays between 50 and 215 against about 1650 in the healthy model. The model works around the missing signal. The workaround is narrow. The gap to the undamaged model is 0.41 on web text, 0.29 on biomedical text and 2.05 on Python code (Figure~\ref{fig:main}, right). One caveat: at this learning rate a weight can move at most about 0.003 in 300 steps, so regrowth to $-0.45$ was not possible.
+
+\begin{table}[t]
+\caption{Loss after 300 steps of training on \wt{}. Top block: 3 seeds. Bottom block: newer tests, one seed each, run on a T4 GPU.}
+\label{tab:repair}
+\centering\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Damage, then training & \wt{} & Web & Code & Biomed. \\
+\midrule
+None & 2.65 & 2.71 & 1.01 & 2.33 \\
+Two weights zeroed & 2.69 & 3.12 & 3.06 & 2.62 \\
+Layer-2 weight only & 2.67 & 2.81 & 1.20 & 2.41 \\
+\midrule
+None & 2.65 & 2.71 & 1.01 & 2.33 \\
+Two weights zeroed & 2.67 & 3.05 & 2.45 & 2.63 \\
+Two whole neurons removed & 2.65 & 2.74 & 1.06 & 2.35 \\
+Two weights zeroed, train & & & & \\
+\quad only those two matrices & 2.80 & 2.64 & 1.13 & 2.28 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Removing the whole neuron.} Structured pruning removes whole units instead of single weights. Zeroing the two neurons that hold the critical weights (one column of each MLP output matrix) costs only \up{0.23} before training, against \up{6.92} for the two single weights. Channel 62 drops about as much either way (216 against 195). After training, the neuron-pruned model nearly matches the undamaged one on every kind of text, with a code gap of 0.06 against 1.44 for the zeroed weights. This partly qualifies Section~\ref{sec:chan}: losing channel 62 is not by itself fatal. My guess, untested, is that zeroing one weight leaves the rest of its neuron writing an unbalanced output into the stream, and that imbalance does much of the harm.
+
+\textbf{Training only the damaged layers.} Training only the two damaged MLP output matrices (10 times the learning rate) recovers \wt{} less well (2.80) but forgets less elsewhere, because most of the model never moves. The two weights still reach only about $-0.016$.
+
+\textbf{Learning from the undamaged model.} The code gap could be a side effect of training only on \wt{} labels. To test this I trained the damaged model to match the untouched model's next-token probabilities on the same \wt{} batches (distillation, KL divergence, 3 seeds), and compared with an undamaged model trained the same way. Distillation narrows the gap on other text but does not close it: 1.19 nats on code against 1.52 for plain training, and 0.26 against 0.33 on web text. The two weights and channel 62 still do not come back (channel 59 to 152). So the missing weights cost something that the original model's outputs on \wt{} do not teach back.
+
+\begin{table}[t]
+\caption{Task scores before and after 300 steps of training on \wt{} (seed 0). ARC-Easy: 500 questions, chance 0.25, standard error about 0.02. LAMBADA: 1000 passages, exact last word. ``Damaged'': the critical weights zeroed (two in Qwen2.5-0.5B, one in OLMo-1B, ten in Qwen2.5-1.5B).}
+\label{tab:down}
+\centering\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+ & & \multicolumn{2}{c}{Before training} & \multicolumn{2}{c}{After training} \\
+Model & Task & Intact & Damaged & Intact & Damaged \\
+\midrule
+Qwen 0.5B & ARC-E & 0.60 & 0.29 & 0.60 & 0.50 \\
+ & LAMBADA & 0.52 & 0.00 & 0.46 & 0.32 \\
+OLMo 1B & ARC-E & 0.59 & 0.30 & 0.61 & 0.54 \\
+ & LAMBADA & 0.60 & 0.00 & 0.58 & 0.54 \\
+Qwen 1.5B & ARC-E & 0.71 & 0.74 & 0.69 & 0.69 \\
+ & LAMBADA & 0.63 & 0.54 & 0.61 & 0.60 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Training on code too.} The code gap could also mean the model only repairs what it is trained on. I trained the damaged model on an even mix of \wt{} and Python code (300 steps, 3 seeds; code training examples kept apart from the evaluation passages), against an undamaged model trained on the same mix. The code gap falls from 1.52 to 0.19 nats (1.16 against 0.97), so most of the code gap came from training only on \wt{}, and code can be relearned without channel 62. Gaps remain elsewhere: 0.18 on web text, 0.14 on biomedical text, and 9 points on both ARC-Easy and LAMBADA (0.53 against 0.62 and 0.38 against 0.47, seed 0). Channel 62 and the weights again stay near zero. Repair follows the training data; the task scores, which no training run targets, stay lower.
+
+\textbf{Training longer.} Perhaps 300 steps is too short. I trained the damaged model for 2000 steps (seed 0). At learning rate $10^{-5}$ the code loss falls from 2.49 at step 300 to 2.32 at step 1000 and ends at 2.40, still far above the undamaged model's 1.01, while web text gets steadily worse (3.05 to 3.28). ARC-Easy and LAMBADA end at 0.53 and 0.35, a little above their 300-step values. The two weights stay below 0.001 in size, although Adam could have moved them about 0.02, and channel 62 climbs only to 294, 17\% of its value. At three times that learning rate every number is worse, and so are those of an undamaged model trained the same way (code 1.78, web text 3.89, ARC-Easy 0.54 after 2000 steps), so that rate is too high for this data. Even there the damaged model stays 0.86 nats worse on code. More training on \wt{} shifts performance between kinds of text and does not rebuild the weights or the channel.
+
+\textbf{Loss hides the damage.} Loss on \wt{} says the plain repair is nearly complete (a gap of 0.04). Task scores say otherwise (Table~\ref{tab:down}). Against an undamaged model trained the same way, the repaired model is 11 points lower on ARC-Easy and 14 points lower on LAMBADA, and its code continuations repeat themselves more than twice as often (repeated 4-grams 0.59 against 0.26). The distilled model does no better on ARC-Easy (0.50) and recovers part of LAMBADA (0.39). These are single runs. The ARC gap is about three times the standard error of a difference between two such scores.
+
+\section{Protecting key weights while disturbing the rest}
+\label{sec:protect}
+
+My mentor suggested another route: keep the key weights fixed, disturb everything else and retrain. This is shrink-and-perturb \citep{ash2020warm} with the important part held safe, and parallels work finding that about 1\% of inputs carries most of what matters when compressing video models \citep{han2026matryovid}. I kept the largest 0.01\% of entries of every attention and MLP matrix fixed (about 36{,}000 weights, including both critical weights), set every other weight to $0.9\,w + 0.1\,\sigma_W\,\epsilon$ ($\sigma_W$ the matrix's standard deviation, $\epsilon$ standard normal noise), and trained for 300 steps, restoring the protected weights after every step. Controls protected a random 0.01\% or nothing.
+
+It did not help (3 seeds, Appendix~\ref{app:protect}). All three disturbed runs end at 2.73 on \wt{}, within one standard deviation of each other on every kind of text, and all end worse than the undisturbed model. Channel 62 still fell from 1687 to about 1340 although both critical weights were kept exactly, which suggests the balance inside their neurons matters, as in the whole-neuron result.
+
+\section{Other models}
+\label{sec:second}
+
+\textbf{OLMo-1B.} To check that this is not a Qwen quirk, I repeated the main test on OLMo-1B (the 0724 release). Scanning the early MLPs finds the same structure: layer 1 writes a first-token value of about $-262$ into channel 1764, far larger than any other early write. The top contributing weight is entry [1764, 1710], which matches the super weight \citet{yu2024superweight} report for this model. Here one weight is enough. Zeroing it alone raises the \wt{} loss from 2.75 to 9.42, drops ARC-Easy from 0.59 to 0.30 and LAMBADA from 0.60 to 0. The second-largest contributor does nothing alone.
+
+After 300 steps of training (3 seeds; embeddings frozen and 8-bit optimizer states to fit the GPU, the same for damaged and undamaged runs), the picture matches Qwen at a smaller size. \wt{} loss ends within 0.02 of an undamaged model (2.65 against 2.63). The weight stays at zero and channel 1764 stays at about 8\% of its value. The damaged model ends 0.15 worse on web text and 0.40 worse on code, though slightly better on biomedical text (2.46 against 2.51). On tasks it is 6.6 points lower on ARC-Easy and 4.2 lower on LAMBADA (seed 0).
+
+\textbf{Qwen2.5-1.5B.} In this model the largest weights by size are harmless: zeroing the largest entry of each of the 28 MLP output matrices changes the loss by at most 0.0003. Searching by activation finds the same pattern as the small model. Layers 1 and 2 each write about half of a first-token value of $-6750$ into channel 408, spread over three to five weights per layer. Zeroing those ten weights removes 99\% of the value but costs only \up{0.09}, about 75 times less than in the small model (Appendix~\ref{app:big}). After 300 steps of training (3 seeds, same memory-saving setup as OLMo) the damaged model ends within 0.03 of an undamaged one on \wt{}, web and biomedical text and 0.06 worse on code, while channel 408 stays at 2\% of its value. So this model also works around the missing value without rebuilding it, and the cost of doing so is small. Task scores agree: zeroing the ten weights costs 8 points of LAMBADA before training, and after training the damaged and undamaged models score the same within noise (Table~\ref{tab:down}). Qwen3-1.7B shows one sensitive layer and no critical pair.
+
+\section{Discussion and limitations}
+
+\textbf{What the evidence shows.} In Qwen2.5-0.5B, two weights out of 494 million carry most of what capping destroys, they combine super-additively, and their effect runs mostly through one first-token value. In both Qwen2.5-0.5B and OLMo-1B, fine-tuning restores the training-domain loss without restoring the weights or the channel, and the repaired model stays worse on other text and on task benchmarks. Distillation, longer training and protecting key weights did not change this in my runs. Adding code to the training mix repaired most of the code gap but not the task scores. How the damage is done matters: removing whole neurons is far gentler than zeroing single weights.
+
+\textbf{What I am inferring.} That later layers use channel 62 as a constant fits \citet{sun2024massive}, but I have not found which components read it. That fine-tuning builds a narrow workaround is a reading of the domain gaps and task scores, not a measured mechanism. \citet{mcclendon2026life} report that training rebuilds massive activations; I see no rebuilding, but their setting is pretraining with weight decay and mine is fine-tuning without it.
+
+\textbf{For evaluation.} Training-domain loss is a poor guide to whether a repair worked. A 0.04 gap in loss came with an 11-point gap on ARC-Easy. Studies that prune or edit weights and report recovery by loss alone may be overstating it.
+
+\textbf{The original question.} No shrink improved later fine-tuning, and the weight norm did not grow during fine-tuning, so there was nothing for a sleep-like shrink to undo (Appendix~\ref{app:sleep}).
+
+\textbf{Limitations.} The strongest effects are in the smallest model; Qwen2.5-1.5B depends on its channel far less. Task scores are single runs on 500 and 1000 items. OLMo and Qwen2.5-1.5B were trained with frozen embeddings and 8-bit optimizer states to fit the GPU. Code loss varies between GPUs (3.06 on T4 against 2.53 on L4 for the same condition), so off-domain numbers are only compared within one setup. All training is on one corpus. I have not read the super-weight papers closely enough to rule out overlap with specific experiments.
+
+\textbf{Next steps.} Find which layers take over channel 62's job; distill on a broad mix of text to see if the code gap closes; protect whole key neurons instead of single weights; explain why the larger Qwen depends on its channel less.
+
+\section*{Code and data}
+All code, result files and figure scripts are at \url{https://github.com/soapy-py/sleep-downscaling}.
+
+\bibliography{refs}
+\bibliographystyle{plainnat}
+
+\clearpage
+\onecolumn
+\appendix
+\section{Shrinking at a matched norm}
+\label{app:shape}
+Each target matrix $W$ is brought to $\gamma\lVert W\rVert_F$ by one of:
+scale, $W \leftarrow \gamma W$;
+subtract, $W \leftarrow \operatorname{sign}(W)\max(|W|-t,0)$;
+cap, $W \leftarrow \operatorname{clip}(W,-c,c)$;
+or cap with the largest 0.01\% of entries left unchanged.
+$t$ and $c$ are found per matrix by bisection; measured norm ratios are within 0.0002 of $\gamma$. Biases, embeddings and normalization weights are not touched.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Share of norm removed & Scale & Subtract & Cap & Cap, top 0.01\% spared \\
+\midrule
+0.1\% & $-0.0001$ & $-0.0002$ & \up{3.83} & \up{0.026} \\
+1\% & \up{0.0008} & \up{0.0042} & \up{5.20} & \up{0.21} \\
+5\% & \up{0.045} & \up{0.16} & \up{5.72} & \up{1.34} \\
+10\% & \up{0.21} & \up{1.38} & \up{6.93} & \up{4.20} \\
+\bottomrule
+\end{tabular}
+\end{center}
+Loss increase on \wt{} text, no training. In Qwen3-1.7B capping at 0.1\% costs \up{0.19} and sparing the top 0.01\% brings it to \up{0.012}. Capping one MLP output matrix at a time at 0.1\%: layer 2 \up{0.21}, layer 3 \up{0.15}, layer 21 \up{0.04}, all others within 0.003. Layers 2 and 3 together: \up{3.66}.
+
+\section{Channel 62}
+\label{app:chan}
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Zeroed & Loss increase & Layer 2 writes & Layer 3 writes & Value after layer 3 \\
+\midrule
+Nothing & 0 & 776.7 & 887.5 & 1667 \\
+Layer-2 weight & \up{1.49} & 26.6 & 810.4 & 840 \\
+Layer-3 weight & \up{0.09} & 776.7 & 349.6 & 1129 \\
+Both & \up{6.92} & 26.6 & 158.7 & 188 \\
+\bottomrule
+\end{tabular}
+\end{center}
+First-token values, mean of 50 passages. Layer 3 does not make up for a missing layer-2 weight: it writes slightly less. Patching (loss increase against the intact model): both zeroed \up{6.92}; both zeroed with healthy channel 62 \up{0.62}; with healthy channel 490 \up{6.42}; intact model with damaged channel 62 \up{5.88}. Patching all positions instead of the first gives the same result to two decimals.
+
+Whole-structure damage, no training (\wt{}, web, code, biomedical): two weights 9.86, 9.93, 10.02, 9.98; two neurons 3.17, 2.62, 1.08, 2.26; all of row 62 in both matrices 12.62, 13.45, 14.42, 13.14.
+
+\section{Qwen2.5-1.5B}
+\label{app:big}
+Channel 408 at the first token: layer 1 writes $-3044$, layer 2 writes $-3414$, a late layer (26) writes $+6632$ and removes it. Zeroing the top five contributing weights in both layers removes 99\% of the value and costs \up{0.092} [0.073, 0.110]. Restoring the healthy value removes 87\% of that; a control channel removes none; the damaged value in the intact model reproduces 91\%. The combination is not super-additive (0.88 times the sum).
+
+\section{The original sleep question}
+\label{app:sleep}
+Shrinking the pretrained model once and then training for 300 steps (3 seeds), no method beat the unshrunk model (\wt{} 2.654). Scaling by 0.9 ended at 2.663, by 0.8 at 2.700, subtracting to 0.8 at 2.971, and capping at 0.1\% at 2.710. The weight norm did not change during fine-tuning (ratio 1.0000). A shrink of queries and keys that leaves the output unchanged trains like a matched learning-rate increase (within 0.0003); a plain shrink is 0.017 to 0.049 worse than that control.
+
+\section{Protect and perturb}
+\label{app:protect}
+\begin{table}[h]
+\caption{Disturb all unprotected weights, then train 300 steps on \wt{}. Means of 3 seeds on an L4 GPU. Across seeds the final losses vary by at most 0.012.}
+\label{tab:protect}
+\centering\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Kept fixed & Step & \wt{} & Web & Code & Biomed. \\
+\midrule
+Not disturbed & 0 & 2.95 & 2.52 & 0.95 & 2.17 \\
+ & 300 & 2.65 & 2.71 & 1.01 & 2.33 \\
+Nothing & 0 & 3.44 & 2.95 & 1.34 & 2.57 \\
+ & 300 & 2.73 & 2.88 & 1.24 & 2.48 \\
+Top 0.01\% & 0 & 3.49 & 3.00 & 1.37 & 2.61 \\
+ & 300 & 2.73 & 2.89 & 1.24 & 2.49 \\
+Random 0.01\% & 0 & 3.47 & 2.97 & 1.36 & 2.58 \\
+ & 300 & 2.73 & 2.89 & 1.23 & 2.47 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Hardware}
+\label{app:hw}
+Three groups of runs used different hardware, and comparisons are only made within a group. (1) The three-seed repair runs in the top block of Table~\ref{tab:repair} used an L4 and a T4; undamaged runs agree across the two within 0.003. (2) The whole-neuron and freezing runs (bottom block) used a T4 with each batch of 8 split into four pieces of 2. (3) Protect-and-perturb, distillation, mixed training, longer training, the task scores and all OLMo and Qwen2.5-1.5B training used an L4. Qwen2.5-0.5B kept float32 weights and standard AdamW; the 1B+ models froze their embeddings and used 8-bit Adam states (bitsandbytes) to fit in 22.5 GB, the same for damaged and undamaged runs. Trained-domain loss is stable across setups; code loss is not (the two-weight model ends at 3.06 on code in group 1 and 2.53 in group 3).
+
+\end{document}
