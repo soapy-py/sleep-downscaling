@@ -1,9 +1,7 @@
-# Two weights, one channel
+# How a Small Transformer Breaks and Recovers When Its Critical Weights Are Removed
 
 What fine-tuning repairs after a language model loses its most important weights.
 CS 2823R course project (Harvard, Fall 2026), Sophie Chen.
-
-The report is `paper/report.pdf` (4 pages plus appendix). The course poster is `poster/poster.pdf`.
 
 ## Findings
 
@@ -32,7 +30,6 @@ negative: no shrink helped, and fine-tuning did not grow the weights.
 ## Layout
 
 ```
-paper/                 report.tex / report.pdf (final 4-page report), main.tex (longer Dec 2 draft), figures, refs.bib
 poster/                course poster, its builder and figures
 notebook_02_cells/     Colab cells for shrinking, zeroing, patching, repair and the 1.5B scan (Dec 2)
 notebook_03/           03_ablation_test.ipynb (Dec 11 runs) and its cells as .py files
