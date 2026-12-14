@@ -2,7 +2,7 @@
 
 Course project for CS 2823R at Harvard (Fall 2026).
 
-I started out wanting to test an idea from sleep research: that the brain shrinks all its
+I started out wanting to test an idea from sleep research that the brain shrinks all its
 synapses by the same factor during sleep, so strong connections stay strong relative to weak
 ones. I wanted to see if doing something similar to a transformer's weights would help it keep
 learning. It didn't, mostly because fine-tuning never grew the weights in the first place, so
