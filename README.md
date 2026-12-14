@@ -1,54 +1,53 @@
-# How a Small Transformer Breaks and Recovers When Its Critical Weights Are Removed
+# sleep-downscaling
 
-What fine-tuning repairs after a language model loses its most important weights.
-CS 2823R course project (Harvard, Fall 2026), Sophie Chen.
+Course project for CS 2823R at Harvard (Fall 2026).
 
-## Findings
+I started out wanting to test an idea from sleep research: that the brain shrinks all its
+synapses by the same factor during sleep, so strong connections stay strong relative to weak
+ones. I wanted to see if doing something similar to a transformer's weights would help it keep
+learning. It didn't, mostly because fine-tuning never grew the weights in the first place, so
+there was nothing to shrink back.
 
-Loss is cross-entropy on 50 held-out passages from each of four kinds of text (Wikipedia, web,
-Python code, biomedical abstracts). Task scores are ARC-Easy and LAMBADA.
+While comparing different ways to shrink, I noticed that capping the largest weights broke
+Qwen2.5-0.5B almost immediately, even when it removed very little. I traced that to two single
+weights in layers 2 and 3. Zeroing both wrecks the model, and almost all of the damage goes
+through one value in the residual stream at the first token.
 
-1. **How you shrink matters more than how much.** In Qwen2.5-0.5B, removing 0.1% of every
-   matrix's norm by scaling costs nothing; removing the same amount by capping the largest
-   weights raises the Wikipedia loss from 2.95 to 6.77.
-2. **Two weights carry the damage.** The largest entries of the MLP output matrices of layers 2
-   and 3 (row 62): +1.49 and +0.09 alone, +6.92 together.
-3. **The damage runs through one channel.** Restoring residual channel 62 at the first token
-   removes 91% of the damage.
-4. **Fine-tuning restores loss, not capability.** After 300 steps on Wikipedia the loss is within
-   0.04 of an undamaged model, but the weights and the channel stay near zero, code stays more than
-   1.4 nats worse, and ARC-Easy and LAMBADA are 11 and 14 points lower.
-5. **The usual fixes do not close the gap.** Distillation from the undamaged model, 2000 steps of
-   training and protecting key weights while disturbing the rest all leave it open.
-6. **How you damage matters too.** Removing the two whole neurons costs +0.23 and recovers almost fully.
-7. **Other models.** OLMo-1B, where one weight breaks the model, shows the same pattern at a smaller
-   size. Qwen2.5-1.5B has the same kind of channel but depends on it far less.
+Most of the project ended up being about what happens when you try to repair a model after
+removing those weights:
 
-The original sleep-inspired question (does a proportional shrink help later fine-tuning?) came out
-negative: no shrink helped, and fine-tuning did not grow the weights.
+- Fine-tuning brings the loss on the training text back, but the weights don't grow back and the
+  model stays worse on other text and on ARC-Easy and LAMBADA.
+- Distilling from the original model, training longer, and keeping the important weights fixed
+  while disturbing the rest didn't close the gap. Adding code to the training data fixed most of
+  the code loss but not the benchmark scores.
+- Removing the whole neuron instead of just the one weight does much less damage.
+- OLMo-1B (one critical weight) shows the same thing on a smaller scale. Qwen2.5-1.5B has the same
+  kind of channel but barely depends on it.
 
-## Layout
+All the numbers are in `notes/results/`, one file per experiment.
+
+## What's here
 
 ```
-poster/                course poster, its builder and figures
-notebook_02_cells/     Colab cells for shrinking, zeroing, patching, repair and the 1.5B scan (Dec 2)
-notebook_03/           03_ablation_test.ipynb (Dec 11 runs) and its cells as .py files
-notes/results/         one note per experiment, with all numbers
-00_*.ipynb, 01_*.ipynb early notebooks
-train.py, prepare.py   from-scratch trainer from the original October plan (not used for the results)
+notebook_02_cells/   Colab cells for the shrinking, zeroing, patching and repair experiments (Dec 2)
+notebook_03/         notebook for the Dec 6-11 experiments, plus its cells as .py files
+notes/results/       results for each experiment
+00_*.ipynb, 01_*.ipynb   early exploration notebooks
+train.py, prepare.py     from-scratch trainer from my original plan (not used for the final results)
 ```
 
-## Running the experiments
+## Running it
 
-The files in `notebook_02_cells/` and `notebook_03/cells/` are Colab cells. Run them in order in a
-GPU runtime. The Dec 11 runs used an L4 (22.5 GB); 1B+ models use frozen embeddings and 8-bit Adam
-states (`bitsandbytes`) to fit. Results are written as JSON to `/content/shrink_vs_decay/`.
+The cells in `notebook_02_cells/` and `notebook_03/cells/` are meant to be run in order in a
+Colab GPU runtime. I used a T4 and an L4. The 1B+ models need frozen embeddings and 8-bit Adam
+(`bitsandbytes`) to fit on an L4. Results get saved as JSON to `/content/shrink_vs_decay/`.
 
-Requirements: `torch`, `transformers`, `datasets`, `numpy`, `matplotlib`, `bitsandbytes`.
+You'll need `torch`, `transformers`, `datasets`, `numpy`, `matplotlib` and `bitsandbytes`.
 
-## Original plan (October 2026)
+## Original plan
 
-The project began as a comparison of sleep-like proportional weight downscaling with weight decay
-during mid-training on chemistry text, using the from-scratch trainer in `train.py`. The
-mid-training stage barely changed the model, so the experiments moved to Qwen2.5-0.5B on Colab.
-The original design is in `notes/edit_map.md`.
+The first version of the project compared sleep-like downscaling with weight decay during
+mid-training on chemistry text, using the trainer in `train.py`. Mid-training barely changed the
+model, so I switched to fine-tuning pretrained Qwen models in Colab. The original design notes
+are in `notes/edit_map.md`.
